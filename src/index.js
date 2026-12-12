@@ -1520,25 +1520,17 @@ export class Hub {
 }
 
 // ---------- Worker entry point ----------
+// Backend only: the web page is hosted somewhere else and connects to /s.
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const wantsSocket = request.headers.get('Upgrade') === 'websocket';
-
-    if (wantsSocket || url.pathname === '/s') {
-      if (!wantsSocket) return new Response('Not found', { status: 426 });
+    if (request.headers.get('Upgrade') === 'websocket') {
       const hub = env.HUB.get(env.HUB.idFromName('global'));
       return hub.fetch(request);
     }
-
-    const res = await env.ASSETS.fetch(request);
-    const out = new Response(res.body, res);
-    out.headers.set('X-Content-Type-Options', 'nosniff');
-    out.headers.set('X-Frame-Options', 'DENY');
-    out.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
-    out.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-    out.headers.set('Permissions-Policy', 'microphone=(self), camera=(), geolocation=(), payment=()');
-    return out;
+    if (new URL(request.url).pathname === '/s') return new Response('Not found', { status: 426 });
+    return new Response('Chet server is running', {
+      headers: { 'X-Content-Type-Options': 'nosniff', 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' }
+    });
   }
 };
