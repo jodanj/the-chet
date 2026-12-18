@@ -14,6 +14,14 @@
  * Retention: channel and room messages are deleted after 7 days, private chats (DMs) after 3 days.
  * If storage ever runs out, the oldest messages are deleted to make room for new ones.
  *
+ * Polls are stored like messages (item.poll), so they follow the same retention rules.
+ * Profile pictures are stored on the account (D1): a small thumbnail for lists/messages and a
+ * bigger picture (about 50 KB) for the profile page.
+ *
+ * Behind CloudFront: set the PROXY_SECRET secret. When a request carries the same value in the
+ * x-chet-proxy header, the visitor's address is read from x-real-ip (set by the CloudFront
+ * Function). Otherwise the address Cloudflare sees is used, so it cannot be faked.
+ *
  * Rooms: any channel named "space:<code>" is private. Only sockets that
  * have entered that code can read it, post in it, or receive its events.
  */
@@ -53,6 +61,18 @@ const SPACE_RE = /^space:[a-z0-9-]{3,20}$/;
 const MAX_SPACES_PER_USER = 10;
 const MAX_SPACES_TOTAL = 200;
 
+const MAX_AVATAR_CHARS = 72000;               // ~50 KB picture once base64-encoded
+const MAX_THUMB_CHARS = 12000;                // small version used in lists and messages
+const AVATAR_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+const MAX_AVATAR_REQ = 40;
+const OFFLINE_CACHE_MS = 30000;
+const MAX_OFFLINE = 500;
+
+const POLL_DURATIONS = new Set([0, 3600e3, 86400e3, 259200e3]);   // none, 1 hour, 1 day, 3 days
+const MAX_POLL_Q = 200, MAX_POLL_OPT = 80, MIN_POLL_OPTS = 2, MAX_POLL_OPTS = 10;
+
+const REAL_IP_RE = /^[0-9a-fA-F:.]{3,45}$/;
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EMOJI_RE = /^\P{ASCII}{1,10}$/u;
 
@@ -79,6 +99,26 @@ function cleanName(v) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 30);
+}
+
+function cleanLine(v, max) {
+  return String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function cleanPoll(p) {
+  if (!p || typeof p !== 'object') return null;
+  const question = cleanLine(p.question, MAX_POLL_Q);
+  const seen = new Set();
+  const options = [];
+  for (const o of Array.isArray(p.options) ? p.options.slice(0, 30) : []) {
+    const text = cleanLine(o, MAX_POLL_OPT);
+    if (!text || seen.has(text.toLowerCase())) continue;
+    seen.add(text.toLowerCase());
+    options.push({ text, votes: [] });
+  }
+  if (!question || options.length < MIN_POLL_OPTS || options.length > MAX_POLL_OPTS) return null;
+  const dur = POLL_DURATIONS.has(p.duration) ? p.duration : 0;
+  return { question, options, multi: !!p.multi, closed: false, ends: dur ? Date.now() + dur : null };
 }
 
 function cleanReason(v) {
@@ -150,6 +190,11 @@ export class Hub {
     this.authFails = new Map();       // ip -> { n, t }
     this.signups = new Map();         // ip -> [timestamps]
     this.schemaReady = null;
+    this.acctList = null;             // cached list of accounts for the Offline section
+    this.acctVer = 0;
+
+    // Keep-alive: the page sends "ping" now and then so proxies don't drop a quiet connection.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
 
     ctx.blockConcurrencyWhile(async () => {
       await this.load();
@@ -308,7 +353,7 @@ export class Hub {
       return new Response('Not found', { status: 426 });
     }
 
-    const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+    const ip = request.headers.get('x-chet-ip') || request.headers.get('cf-connecting-ip') || 'unknown';
     const [client, server] = Object.values(new WebSocketPair());
 
     if (this.barredIPs.has(ip)) {
@@ -396,7 +441,7 @@ export class Hub {
 
   getRoster() {
     return this.joinedSockets()
-      .map(([, u]) => ({ name: u.name, isOwner: !!u.isOwner, isAdmin: !!u.isAdmin, isVIP: !!u.isVIP }))
+      .map(([, u]) => ({ name: u.name, isOwner: !!u.isOwner, isAdmin: !!u.isAdmin, isVIP: !!u.isVIP, color: this.profiles.get(lc(u.name))?.color || 'default' }))
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
@@ -463,6 +508,12 @@ export class Hub {
       case 'setBio': return this.onSetBio(ws, data, user);
       case 'changePassword': return this.onChangePassword(ws, data, user);
       case 'deleteAccount': return this.onDeleteAccount(ws, data, user);
+      case 'getAvatars': return this.onGetAvatars(ws, data);
+      case 'setAvatar': return this.onSetAvatar(ws, data, user);
+      case 'clearAvatar': return this.onClearAvatar(ws, user);
+      case 'getOffline': return this.onGetOffline(ws);
+      case 'pollVote': return this.onPollVote(ws, data, user);
+      case 'pollClose': return this.onPollClose(ws, data, user);
       case 'avOffer': return this.relayAv(user, data, 'avOffer', 'offer');
       case 'avAnswer': return this.relayAv(user, data, 'avAnswer', 'answer');
       case 'avCand': return this.relayAv(user, data, 'avCand', 'candidate');
@@ -504,14 +555,14 @@ export class Hub {
       const db = this.env.DB;
       this.schemaReady = (async () => {
         await db.batch([
-          db.prepare('CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, username TEXT NOT NULL, username_lc TEXT NOT NULL UNIQUE, salt TEXT NOT NULL, hash TEXT NOT NULL, role TEXT, created INTEGER NOT NULL, bio TEXT, banned INTEGER NOT NULL DEFAULT 0, ban_reason TEXT)'),
+          db.prepare('CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, username TEXT NOT NULL, username_lc TEXT NOT NULL UNIQUE, salt TEXT NOT NULL, hash TEXT NOT NULL, role TEXT, created INTEGER NOT NULL, bio TEXT, banned INTEGER NOT NULL DEFAULT 0, ban_reason TEXT, avatar TEXT, thumb TEXT)'),
           db.prepare('CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, created INTEGER NOT NULL)'),
           db.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account_id)')
         ]);
         // Databases created by the previous version are upgraded in place.
         const { results } = await db.prepare('PRAGMA table_info(accounts)').all();
         const have = new Set((results || []).map((c) => c.name));
-        for (const [col, def] of [['bio', 'TEXT'], ['banned', 'INTEGER NOT NULL DEFAULT 0'], ['ban_reason', 'TEXT']]) {
+        for (const [col, def] of [['bio', 'TEXT'], ['banned', 'INTEGER NOT NULL DEFAULT 0'], ['ban_reason', 'TEXT'], ['avatar', 'TEXT'], ['thumb', 'TEXT']]) {
           if (!have.has(col)) await db.prepare(`ALTER TABLE accounts ADD COLUMN ${col} ${def}`).run();
         }
       })().catch((err) => { this.schemaReady = null; throw err; });
@@ -651,6 +702,7 @@ export class Hub {
         return this.reject(ws, 'denied', 'That username is taken');
       }
       account = { id, username: name, role: null };
+      this.dropAcctList();
       this.signups.get(ip).push(Date.now());
     }
     if (mode === 'login' || mode === 'signup') {
@@ -767,7 +819,7 @@ export class Hub {
 
   // ----- entries -----
 
-  buildItem(user, data, body, media) {
+  buildItem(user, data, body, media, poll) {
     const profile = this.profiles.get(lc(user.name));
     return {
       id: crypto.randomUUID(),
@@ -778,11 +830,20 @@ export class Hub {
       color: profile?.color || 'default',
       ref: typeof data.ref === 'string' ? data.ref.slice(0, 64) : null,
       marks: {},
-      media
+      media,
+      ...(poll ? { poll } : {})
     };
   }
 
   readContent(ws, data) {
+    if (data.poll != null) {
+      const poll = cleanPoll(data.poll);
+      if (!poll) {
+        send(ws, { type: 'fault', message: `A poll needs a question and ${MIN_POLL_OPTS}-${MAX_POLL_OPTS} different options` });
+        return null;
+      }
+      return { body: '', media: null, poll };
+    }
     const body = typeof data.body === 'string' ? data.body.slice(0, MAX_TEXT) : '';
     let media = null;
     if (data.media != null) {
@@ -860,7 +921,7 @@ export class Hub {
     if (!this.checkBurst(ws, user)) return;
     this.lastPostAt.set(key, Date.now());
 
-    const item = this.buildItem(user, data, content.body, content.media);
+    const item = this.buildItem(user, data, content.body, content.media, content.poll);
     item.board = data.board;
 
     const list = this.boardList(data.board, true);
@@ -894,7 +955,7 @@ export class Hub {
     }
     if (!this.checkBurst(ws, user)) return;
 
-    const item = this.buildItem(user, data, content.body, content.media);
+    const item = this.buildItem(user, data, content.body, content.media, content.poll);
     item.thread = data.thread;
 
     if (!this.links.has(data.thread)) this.links.set(data.thread, []);
@@ -992,6 +1053,132 @@ export class Hub {
     const color = COLORS.includes(data.color) ? data.color : 'default';
     this.profiles.set(lc(user.name), { color });
     this.saveMeta();
+  }
+
+  // ----- polls -----
+
+  // Finds the message a poll action points at, or null when it doesn't exist or isn't allowed.
+  findItem(data, user) {
+    if (data.priv) {
+      if (!this.isLinkMember(data.thread, user.uuid)) return null;
+      const item = (this.links.get(data.thread) || []).find((m) => m.id === data.id);
+      return item ? { item, priv: true, recipients: this.linkMembers.get(data.thread).map((p) => p.uuid) } : null;
+    }
+    if (!validBoard(data.board) || !this.canAccessBoard(user, data.board)) return null;
+    const item = (this.boardList(data.board) || []).find((m) => m.id === data.id);
+    return item ? { item, priv: false, recipients: null } : null;
+  }
+
+  publishPoll(found) {
+    const { item, priv, recipients } = found;
+    this.store(priv ? tKey(item) : bKey(item), item);
+    const update = { type: 'pollUpdate', id: item.id, poll: item.poll, priv, board: item.board, thread: item.thread };
+    if (recipients) this.sendToUuids(recipients, update);
+    else this.broadcastBoard(item.board, update);
+  }
+
+  pollOpen(poll) {
+    return !poll.closed && !(poll.ends && Date.now() > poll.ends);
+  }
+
+  onPollVote(ws, data, user) {
+    const found = this.findItem(data, user);
+    if (!found || !found.item.poll) return;
+    const poll = found.item.poll;
+    if (!this.pollOpen(poll)) { send(ws, { type: 'fault', message: 'This poll is closed' }); return; }
+    const i = Number.isInteger(data.option) ? data.option : -1;
+    if (i < 0 || i >= poll.options.length) return;
+
+    const opt = poll.options[i];
+    const had = opt.votes.includes(user.name);
+    if (poll.multi) {
+      if (had) opt.votes = opt.votes.filter((n) => n !== user.name);
+    } else {
+      for (const o of poll.options) o.votes = o.votes.filter((n) => n !== user.name);
+    }
+    if (!had) opt.votes.push(user.name);
+    this.publishPoll(found);
+  }
+
+  onPollClose(ws, data, user) {
+    const found = this.findItem(data, user);
+    if (!found || !found.item.poll) return;
+    const mine = lc(found.item.by) === lc(user.name);
+    if (!mine && !(isStaff(user) && !found.priv)) return;
+    if (found.item.poll.closed) return;
+    found.item.poll.closed = true;
+    this.publishPoll(found);
+  }
+
+  // ----- profile pictures -----
+
+  async onGetAvatars(ws, data) {
+    const db = this.env.DB;
+    if (!db || !Array.isArray(data.names)) return;
+    const names = [...new Set(data.names.slice(0, MAX_AVATAR_REQ).map((n) => lc(String(n)).slice(0, 30)).filter(Boolean))];
+    if (!names.length) return;
+    await this.ensureSchema();
+    const { results } = await db.prepare(
+      `SELECT username_lc, thumb FROM accounts WHERE username_lc IN (${names.map(() => '?').join(',')})`
+    ).bind(...names).all();
+    const found = new Map((results || []).map((r) => [r.username_lc, r.thumb]));
+    for (const name of names) send(ws, { type: 'avatar', name, pic: found.get(name) || null });
+  }
+
+  async onSetAvatar(ws, data, user) {
+    if (!user.acct || !this.env.DB) { send(ws, { type: 'fault', message: 'Sign up to set a profile picture' }); return; }
+    const { pic, thumb } = data;
+    const ok = (v, max) => typeof v === 'string' && v.length <= max && AVATAR_RE.test(v);
+    if (!ok(pic, MAX_AVATAR_CHARS) || !ok(thumb, MAX_THUMB_CHARS)) {
+      send(ws, { type: 'fault', message: 'That picture is invalid or too large' });
+      return;
+    }
+    await this.ensureSchema();
+    await this.env.DB.prepare('UPDATE accounts SET avatar = ?, thumb = ? WHERE id = ?').bind(pic, thumb, user.uuid).run();
+    this.broadcast({ type: 'avatarChanged', name: user.name });
+    this.ok(ws, 'Profile picture saved');
+    await this.onGetProfile(ws, { name: user.name }, user);
+  }
+
+  async onClearAvatar(ws, user) {
+    if (!user.acct || !this.env.DB) return;
+    await this.ensureSchema();
+    await this.env.DB.prepare('UPDATE accounts SET avatar = NULL, thumb = NULL WHERE id = ?').bind(user.uuid).run();
+    this.broadcast({ type: 'avatarChanged', name: user.name });
+    this.ok(ws, 'Profile picture removed');
+    await this.onGetProfile(ws, { name: user.name }, user);
+  }
+
+  // ----- offline members (accounts that are not connected right now) -----
+
+  dropAcctList() {
+    this.acctList = null;
+    this.acctVer++;
+  }
+
+  async onGetOffline(ws) {
+    const db = this.env.DB;
+    if (!db) { send(ws, { type: 'offline', members: [] }); return; }
+    let rows = this.acctList && Date.now() - this.acctList.t <= OFFLINE_CACHE_MS ? this.acctList.rows : null;
+    if (!rows) {
+      const ver = this.acctVer;
+      await this.ensureSchema();
+      const { results } = await db.prepare('SELECT username, role FROM accounts WHERE banned = 0 ORDER BY username_lc LIMIT ?').bind(MAX_OFFLINE).all();
+      rows = results || [];
+      // Don't keep the result if an account was added, removed or changed while we were reading.
+      if (ver === this.acctVer) this.acctList = { t: Date.now(), rows };
+    }
+    const online = new Set(this.joinedSockets().map(([, u]) => lc(u.name)));
+    const members = rows
+      .filter((r) => !online.has(lc(r.username)))
+      .map((r) => ({
+        name: r.username,
+        isOwner: r.role === 'owner',
+        isAdmin: r.role === 'admin' || r.role === 'owner',
+        isVIP: r.role === 'vip',
+        color: this.profiles.get(lc(r.username))?.color || 'default'
+      }));
+    send(ws, { type: 'offline', members });
   }
 
   // ----- hiding members -----
@@ -1360,6 +1547,7 @@ export class Hub {
     if (acct.role === 'owner') { send(ws, { type: 'fault', message: 'Owner accounts cannot be changed here' }); return; }
 
     await this.env.DB.prepare('UPDATE accounts SET role = ? WHERE id = ?').bind(role === 'none' ? null : role, acct.id).run();
+    this.dropAcctList();
 
     const label = role === 'admin' ? 'a Mod (admin)' : role === 'vip' ? 'a VIP' : 'a regular member';
     const t = this.findMember(acct.username);
@@ -1386,6 +1574,7 @@ export class Hub {
     const reason = cleanReason(data.reason);
     await this.env.DB.prepare('UPDATE accounts SET banned = ?, ban_reason = ? WHERE id = ?')
       .bind(banned ? 1 : 0, banned && reason ? reason : null, acct.id).run();
+    this.dropAcctList();
 
     if (banned) {
       await this.env.DB.prepare('DELETE FROM sessions WHERE account_id = ?').bind(acct.id).run();
@@ -1409,7 +1598,7 @@ export class Hub {
     let acct = null;
     if (this.env.DB) {
       await this.ensureSchema();
-      acct = await this.env.DB.prepare('SELECT username, role, created, bio, banned FROM accounts WHERE username_lc = ?').bind(lc(name)).first();
+      acct = await this.env.DB.prepare('SELECT username, role, created, bio, banned, avatar FROM accounts WHERE username_lc = ?').bind(lc(name)).first();
     }
     if (!acct && !online) { send(ws, { type: 'profile', name, deleted: true }); return; }
     const username = acct ? acct.username : online.user.name;
@@ -1420,6 +1609,7 @@ export class Hub {
       role: acct ? acct.role || null : null,
       created: acct ? acct.created : null,
       bio: acct && acct.bio ? acct.bio : '',
+      pic: acct && acct.avatar ? acct.avatar : null,
       color: this.profiles.get(lc(username))?.color || 'default',
       online: !!online,
       self: lc(username) === lc(user.name)
@@ -1484,6 +1674,8 @@ export class Hub {
     }
     for (let i = 0; i < keys.length; i += 128) await this.ctx.storage.delete(keys.slice(i, i + 128));
 
+    this.dropAcctList();
+    this.broadcast({ type: 'avatarChanged', name: acct.username });
     this.hidden.delete(acct.id);
     for (const m of this.hidden.values()) m.delete(acct.id);
     this.profiles.delete(lc(acct.username));
@@ -1520,15 +1712,34 @@ export class Hub {
 }
 
 // ---------- Worker entry point ----------
-// Backend only: the web page is hosted somewhere else and connects to /s.
+// Backend only: the web page is hosted somewhere else (for example S3 + CloudFront) and connects to /s.
+
+// The visitor's address. Behind CloudFront every request comes from CloudFront, so the real address
+// is passed in x-real-ip. It is only believed when the secret header matches PROXY_SECRET.
+function clientIp(request, env) {
+  const direct = request.headers.get('cf-connecting-ip') || 'unknown';
+  if (!env.PROXY_SECRET || !safeEqual(request.headers.get('x-chet-proxy') || '', env.PROXY_SECRET)) {
+    return { ip: direct, viaProxy: false };
+  }
+  const real = (request.headers.get('x-real-ip') || '').trim();
+  return { ip: REAL_IP_RE.test(real) ? real : direct, viaProxy: true };
+}
 
 export default {
   async fetch(request, env) {
     if (request.headers.get('Upgrade') === 'websocket') {
+      const headers = new Headers(request.headers);
+      headers.set('x-chet-ip', clientIp(request, env).ip);
+      headers.delete('x-chet-proxy');
       const hub = env.HUB.get(env.HUB.idFromName('global'));
-      return hub.fetch(request);
+      return hub.fetch(new Request(request, { headers }));
     }
-    if (new URL(request.url).pathname === '/s') return new Response('Not found', { status: 426 });
+    const url = new URL(request.url);
+    if (url.pathname === '/s') {
+      // Setup check: open https://your-site/s?ip - it shows the address the server sees for you.
+      if (url.searchParams.has('ip')) return Response.json(clientIp(request, env), { headers: { 'Cache-Control': 'no-store' } });
+      return new Response('Not found', { status: 426 });
+    }
     return new Response('Chet server is running', {
       headers: { 'X-Content-Type-Options': 'nosniff', 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' }
     });
